@@ -232,7 +232,24 @@ export class AICustomizationItemNormalizer {
 
 	private inferStorageAndGroup(item: ICustomizationItem): { storage: PromptsStorage; groupKey?: string; isBuiltin?: boolean; extensionId?: string; pluginUri?: URI } {
 		const groupKey = item.groupKey;
-		const isBuiltin = groupKey === BUILTIN_STORAGE;
+		const hasBuiltinStorage = (item.storage as unknown as string) === BUILTIN_STORAGE;
+		const isBuiltin = groupKey === BUILTIN_STORAGE || hasBuiltinStorage;
+
+		// Provider-supplied built-in items (e.g. the Agents app remote provider)
+		// may declare themselves as built-in via `groupKey` or `storage` without
+		// any extensionId/pluginUri/workspace anchor. Honor that signal up front
+		// so they don't get misclassified into the User group by the URI sniffing
+		// fallback below.
+		if (isBuiltin && !item.extensionId && !item.pluginUri) {
+			return { storage: PromptsStorage.extension, groupKey: BUILTIN_STORAGE, isBuiltin: true };
+		}
+
+		// Provider rows that already carry an explicit plugin storage but no
+		// local pluginUri (e.g. AHP remote host plugin rows) should remain in
+		// the Plugins group rather than being routed by URI inference.
+		if ((item.storage === PromptsStorage.plugin) && !item.extensionId) {
+			return { storage: PromptsStorage.plugin, pluginUri: item.pluginUri, groupKey, isBuiltin };
+		}
 
 		if (item.extensionId) {
 			const extensionIdentifier = new ExtensionIdentifier(item.extensionId);
@@ -272,7 +289,13 @@ export class AICustomizationItemNormalizer {
 			}
 			return { storage: PromptsStorage.extension, extensionId, groupKey, isBuiltin };
 		}
-		return { storage: PromptsStorage.user };
+
+		// If the provider supplied an explicit storage that we haven't already
+		// handled (e.g. user/local), respect it rather than collapsing to user.
+		if (item.storage === PromptsStorage.local || item.storage === PromptsStorage.user) {
+			return { storage: item.storage, groupKey, isBuiltin };
+		}
+		return { storage: PromptsStorage.user, groupKey, isBuiltin };
 	}
 
 }
