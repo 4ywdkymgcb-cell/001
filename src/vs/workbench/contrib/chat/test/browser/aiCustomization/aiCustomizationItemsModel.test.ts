@@ -11,6 +11,7 @@ import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { DisposableStore } from '../../../../../../base/common/lifecycle.js';
 import { ResourceSet } from '../../../../../../base/common/map.js';
 import { ISettableObservable, observableValue } from '../../../../../../base/common/observable.js';
+import { URI } from '../../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
 import { TestInstantiationService } from '../../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 import { workbenchInstantiationService } from '../../../../../test/browser/workbenchTestServices.js';
@@ -20,6 +21,8 @@ import { ICustomizationHarnessService, ICustomizationItem, ICustomizationItemPro
 import { ContributionEnablementState } from '../../../common/enablement.js';
 import { IAgentPluginService } from '../../../common/plugins/agentPluginService.js';
 import { IPromptsService, PromptsStorage } from '../../../common/promptSyntax/service/promptsService.js';
+import { BUILTIN_STORAGE } from '../../../browser/aiCustomization/aiCustomizationManagement.js';
+import { PromptsType } from '../../../common/promptSyntax/promptTypes.js';
 
 suite('AICustomizationItemsModel', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -189,6 +192,33 @@ suite('AICustomizationItemsModel', () => {
 
 			const sourceA2 = model.getActiveItemSource();
 			assert.notStrictEqual(sourceA1, sourceA2);
+		});
+
+		test('items with groupKey BUILTIN_STORAGE (no extensionId/pluginUri) stay in Built-in group', async () => {
+			// Repro of "Agents app built-in shown as User": the Agents app's
+			// customization provider declares its built-in agents only via
+			// `groupKey: BUILTIN_STORAGE`, with no extensionId/pluginUri and a
+			// non-workspace URI. The normalizer must preserve groupKey/isBuiltin
+			// so the list widget renders them under "Built-in" rather than
+			// "User".
+			providerA_items = [{
+				uri: URI.parse('agent-app://builtin/coder.agent.md'),
+				type: PromptsType.agent,
+				name: 'Coder',
+				groupKey: BUILTIN_STORAGE,
+				enabled: true,
+				extensionId: undefined,
+				pluginUri: undefined,
+			}];
+
+			const model = disposables.add(instaService.createInstance(AICustomizationItemsModel));
+			const items = model.getItems(AICustomizationManagementSection.Agents);
+			await model.whenSectionLoaded(AICustomizationManagementSection.Agents);
+
+			const list = items.get();
+			assert.strictEqual(list.length, 1);
+			assert.strictEqual(list[0].groupKey, BUILTIN_STORAGE);
+			assert.strictEqual(list[0].isBuiltin, true);
 		});
 	});
 });
