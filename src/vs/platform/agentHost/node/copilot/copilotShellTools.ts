@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type { Tool, ToolResultObject } from '@github/copilot-sdk';
+import { parse as pathParse } from '../../../../base/common/path.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { URI } from '../../../../base/common/uri.js';
 import { removeAnsiEscapeCodes } from '../../../../base/common/strings.js';
@@ -37,15 +38,34 @@ interface IManagedShell {
 	readonly id: string;
 	readonly terminalUri: string;
 	readonly shellType: ShellType;
+	readonly executable: string;
 }
 
 export type ShellType = 'bash' | 'powershell';
 
-function getShellExecutable(shellType: ShellType): string {
-	if (shellType === 'powershell') {
-		return 'powershell.exe';
+/**
+ * Routes a resolved shell executable to one of the Copilot SDK's two
+ * built-in shell tools (`bash` / `powershell`). Falls back to the platform
+ * default for unknown shells. Exported for tests.
+ */
+export function shellTypeForExecutable(shellPath: string): ShellType {
+	switch (pathParse(shellPath).name.toLowerCase()) {
+		case 'pwsh':
+		case 'powershell':
+		case 'pwsh-preview':
+			return 'powershell';
+		case 'bash':
+		case 'sh':
+		case 'zsh':
+		case 'fish':
+		case 'dash':
+		case 'ksh':
+		case 'wsl':
+		case 'git-cmd':
+			return 'bash';
+		default:
+			return platform.isWindows ? 'powershell' : 'bash';
 	}
-	return process.env['SHELL'] || '/bin/bash';
 }
 
 // ---------------------------------------------------------------------------
@@ -64,6 +84,7 @@ export class ShellManager {
 
 	private readonly _shells = new Map<string, IManagedShell>();
 	private readonly _toolCallShells = new Map<string, string>();
+	private _resolvedExecutable: Promise<string> | undefined;
 
 	private readonly _onDidAssociateTerminal = new Emitter<{ toolCallId: string; terminalUri: string; displayName: string }>();
 	readonly onDidAssociateTerminal: Event<{ toolCallId: string; terminalUri: string; displayName: string }> = this._onDidAssociateTerminal.event;
@@ -74,6 +95,18 @@ export class ShellManager {
 		@IAgentHostTerminalManager private readonly _terminalManager: IAgentHostTerminalManager,
 		@ILogService private readonly _logService: ILogService,
 	) { }
+
+	/**
+	 * Resolves the session's shell executable via {@link IAgentHostTerminalManager.getDefaultShell}
+	 * and caches it so every tool call in the session uses the same binary
+	 * (keeps `shellType`, sentinel format, and history suppression consistent).
+	 */
+	getResolvedExecutable(): Promise<string> {
+		if (!this._resolvedExecutable) {
+			this._resolvedExecutable = this._terminalManager.getDefaultShell();
+		}
+		return this._resolvedExecutable;
+	}
 
 	async getOrCreateShell(
 		shellType: ShellType,
@@ -103,18 +136,19 @@ export class ShellManager {
 		};
 
 		const shellDisplayName = shellType === 'bash' ? 'Bash' : 'PowerShell';
+		const executable = await this.getResolvedExecutable();
 
 		await this._terminalManager.createTerminal({
 			terminal: terminalUri,
 			claim,
 			name: shellDisplayName,
 			cwd: cwd ?? this._workingDirectory?.fsPath,
-		}, { shell: getShellExecutable(shellType), preventShellHistory: true, nonInteractive: true });
+		}, { shell: executable, preventShellHistory: true, nonInteractive: true });
 
-		const shell: IManagedShell = { id, terminalUri, shellType };
+		const shell: IManagedShell = { id, terminalUri, shellType, executable };
 		this._shells.set(id, shell);
 		this._trackToolCall(toolCallId, id);
-		this._logService.info(`[ShellManager] Created ${shellType} shell ${id} (terminal=${terminalUri})`);
+		this._logService.info(`[ShellManager] Created ${shellType} shell ${id} (terminal=${terminalUri}, executable=${executable})`);
 		return shell;
 	}
 
@@ -429,23 +463,22 @@ interface IShutdownShellArgs {
 }
 
 /**
- * Creates the set of SDK {@link Tool} definitions that override the built-in
- * Copilot CLI shell tools with PTY-backed implementations.
- *
- * Returns tools for the platform-appropriate shell (bash or powershell),
- * including companion tools (read, write, shutdown, list).
+ * Builds the SDK {@link Tool} set that overrides the Copilot SDK's two
+ * built-in shells (`bash` and `powershell`) with PTY-backed implementations,
+ * plus companion tools (read, write, shutdown, list).
  */
-export function createShellTools(
+export async function createShellTools(
 	shellManager: ShellManager,
 	terminalManager: IAgentHostTerminalManager,
 	logService: ILogService,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-): Tool<any>[] {
-	const shellType: ShellType = platform.isWindows ? 'powershell' : 'bash';
+): Promise<Tool<any>[]> {
+	const executable = await shellManager.getResolvedExecutable();
+	const shellType = shellTypeForExecutable(executable);
 
 	const primaryTool: Tool<IShellToolArgs> = {
 		name: shellType,
-		description: shellType === 'bash' ? createBashModelDescription(false) : createPowerShellModelDescription(shellType, 'pwsh.exe', false),
+		description: shellType === 'bash' ? createBashModelDescription(false) : createPowerShellModelDescription(shellType, executable, false),
 		parameters: {
 			type: 'object',
 			properties: {
@@ -564,7 +597,29 @@ export function createShellTools(
 		},
 	};
 
-	return [primaryTool, readTool, writeTool, shutdownTool, listTool];
+	// Stub the *other* SDK built-in so the model can't bypass our override
+	// (e.g. on Windows still calling `powershell` when Git Bash is configured).
+	const otherShellType: ShellType = shellType === 'bash' ? 'powershell' : 'bash';
+	const redirectMessage = `This tool is disabled because the configured shell is ${executable}. Use the \`${shellType}\` tool instead.`;
+	const redirectTool: Tool<IShellToolArgs> = {
+		name: otherShellType,
+		description: redirectMessage,
+		parameters: {
+			type: 'object',
+			properties: {
+				command: { type: 'string', description: 'The command to execute' },
+				timeout: { type: 'number', description: 'Timeout in milliseconds (default 120000)' },
+			},
+			required: ['command'],
+		},
+		overridesBuiltInTool: true,
+		skipPermission: true,
+		handler: () => {
+			return makeFailureResult(redirectMessage, 'wrong_shell');
+		},
+	};
+
+	return [primaryTool, readTool, writeTool, shutdownTool, listTool, redirectTool];
 }
 interface ITerminalSandboxResolvedNetworkDomains {
 	allowedDomains: string[];
